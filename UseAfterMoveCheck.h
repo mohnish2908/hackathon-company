@@ -6,23 +6,43 @@
 #include "clang/AST/Decl.h"
 
 #include <unordered_map>
+#include <unordered_set>   // ✅ FIXED
 
 using namespace clang;
 using namespace clang::ast_matchers;
 
 namespace {
 
-// Track moved-from variables per function
 struct FunctionState {
     std::unordered_set<const VarDecl*> movedVars;
 };
 
 std::unordered_map<const FunctionDecl*, FunctionState> stateMap;
 
-// Check std::move / std::forward
-bool isMoveLikeCall(const CallExpr* call) {
+// --------------------------------
 
-    if (!call) return false;
+const FunctionDecl* getEnclosingFunction(ASTContext *context, const Stmt *stmt) {
+
+    const Stmt *current = stmt;
+
+    while (current) {
+        auto parents = context->getParents(*current);
+
+        if (parents.empty())
+            return nullptr;
+
+        if (const auto *fd = parents[0].get<FunctionDecl>())
+            return fd;
+
+        current = parents[0].get<Stmt>();
+    }
+
+    return nullptr;
+}
+
+// --------------------------------
+
+bool isMoveLikeCall(const CallExpr* call) {
 
     const FunctionDecl* callee = call->getDirectCallee();
     if (!callee) return false;
@@ -32,76 +52,55 @@ bool isMoveLikeCall(const CallExpr* call) {
     return (name == "move" || name == "forward");
 }
 
-// Extract variable from expression
-const VarDecl* getVarFromExpr(const Expr* expr) {
+// --------------------------------
+
+const VarDecl* getVar(const Expr* expr) {
 
     expr = expr->IgnoreParenImpCasts();
 
-    if (const auto* declRef = dyn_cast<DeclRefExpr>(expr)) {
-        return dyn_cast<VarDecl>(declRef->getDecl());
+    if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
+        return dyn_cast<VarDecl>(ref->getDecl());
     }
 
     return nullptr;
 }
 
-// Allow std::unique_ptr
+// --------------------------------
+
 bool isUniquePtr(const VarDecl* var) {
 
     if (!var) return false;
 
-    std::string type = var->getType().getAsString();
+    std::string t = var->getType().getAsString();
 
-    return type.find("unique_ptr") != std::string::npos;
+    return t.find("unique_ptr") != std::string::npos;
 }
 
 } // namespace
 
-void UseAfterMoveCheck::registerMatchers(MatchFinder &finder) {
+// =======================================
 
-    finder.addMatcher(functionDecl(isDefinition()).bind("func"), this);
+void UseAfterMoveCheck::registerMatchers(MatchFinder &finder) {
 
     finder.addMatcher(callExpr().bind("call"), this);
 
-    finder.addMatcher(binaryOperator().bind("binop"), this);
+    finder.addMatcher(binaryOperator().bind("assign"), this);
 
     finder.addMatcher(declRefExpr().bind("use"), this);
 }
 
+// =======================================
+
 void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
 
     const auto *SM = result.SourceManager;
+    auto *context = result.Context;
 
     // ============================
-    // 🔹 INIT FUNCTION STATE
+    // 🔹 MOVE DETECTION
     // ============================
-    if (const auto *func =
-            result.Nodes.getNodeAs<FunctionDecl>("func")) {
 
-        stateMap[func] = FunctionState{};
-        return;
-    }
-
-    const FunctionDecl* currentFunc = nullptr;
-
-    // Find enclosing function
-    if (!result.Context->getParents(*result.Nodes.getMap().begin()->second.get<Stmt>()).empty()) {
-        for (auto &p : result.Context->getParents(*result.Nodes.getMap().begin()->second.get<Stmt>())) {
-            if (const auto *f = p.get<FunctionDecl>()) {
-                currentFunc = f;
-                break;
-            }
-        }
-    }
-
-    if (!currentFunc) return;
-
-    auto &state = stateMap[currentFunc];
-
-    // ============================
-    // 🔹 DETECT MOVE
-    // ============================
-    if (const auto *call =
-            result.Nodes.getNodeAs<CallExpr>("call")) {
+    if (const auto *call = result.Nodes.getNodeAs<CallExpr>("call")) {
 
         if (!isMoveLikeCall(call))
             return;
@@ -109,63 +108,64 @@ void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
         if (call->getNumArgs() == 0)
             return;
 
-        const VarDecl* var = getVarFromExpr(call->getArg(0));
-
-        if (!var)
-            return;
+        const VarDecl* var = getVar(call->getArg(0));
+        if (!var) return;
 
         if (isUniquePtr(var))
             return;
 
-        state.movedVars.insert(var);
+        const FunctionDecl* func = getEnclosingFunction(context, call);
+        if (!func) return;
+
+        stateMap[func].movedVars.insert(var);
         return;
     }
 
     // ============================
     // 🔹 ASSIGNMENT RESET
     // ============================
-    if (const auto *binop =
-            result.Nodes.getNodeAs<BinaryOperator>("binop")) {
 
-        if (!binop->isAssignmentOp())
+    if (const auto *bin = result.Nodes.getNodeAs<BinaryOperator>("assign")) {
+
+        if (!bin->isAssignmentOp())
             return;
 
-        const VarDecl* var = getVarFromExpr(binop->getLHS());
+        const VarDecl* var = getVar(bin->getLHS());
+        if (!var) return;
 
-        if (!var)
-            return;
+        const FunctionDecl* func = getEnclosingFunction(context, bin);
+        if (!func) return;
 
-        // assignment resets state
-        state.movedVars.erase(var);
+        stateMap[func].movedVars.erase(var);
         return;
     }
 
     // ============================
     // 🔹 USE AFTER MOVE
     // ============================
-    if (const auto *use =
-            result.Nodes.getNodeAs<DeclRefExpr>("use")) {
 
-        const VarDecl* var =
-            dyn_cast<VarDecl>(use->getDecl());
+    if (const auto *use = result.Nodes.getNodeAs<DeclRefExpr>("use")) {
 
-        if (!var)
+        const VarDecl* var = dyn_cast<VarDecl>(use->getDecl());
+        if (!var) return;
+
+        const FunctionDecl* func = getEnclosingFunction(context, use);
+        if (!func) return;
+
+        auto it = stateMap.find(func);
+        if (it == stateMap.end())
             return;
 
-        if (state.movedVars.find(var) == state.movedVars.end())
+        if (it->second.movedVars.find(var) == it->second.movedVars.end())
             return;
 
         if (isUniquePtr(var))
             return;
 
-        // Skip LHS of assignment
-        const auto &parents =
-            result.Context->getParents(*use);
-
-        for (const auto &p : parents) {
-            if (const auto *bin =
-                    p.get<BinaryOperator>()) {
-
+        // Ignore assignment LHS
+        auto parents = context->getParents(*use);
+        if (!parents.empty()) {
+            if (const auto *bin = parents[0].get<BinaryOperator>()) {
                 if (bin->isAssignmentOp() &&
                     bin->getLHS()->IgnoreParenImpCasts() == use)
                     return;
