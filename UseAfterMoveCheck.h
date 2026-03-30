@@ -2,16 +2,19 @@
 
 #include "clang/ASTMatchers/ASTMatchers.h"
 #include "clang/AST/Expr.h"
-#include "clang/AST/Stmt.h"
 #include "clang/AST/Decl.h"
 
 #include <unordered_map>
-#include <unordered_set>   // ✅ FIXED
+#include <unordered_set>
 
 using namespace clang;
 using namespace clang::ast_matchers;
 
 namespace {
+
+// ============================
+// 🔹 State per function
+// ============================
 
 struct FunctionState {
     std::unordered_set<const VarDecl*> movedVars;
@@ -19,30 +22,14 @@ struct FunctionState {
 
 std::unordered_map<const FunctionDecl*, FunctionState> stateMap;
 
-// --------------------------------
+// ============================
+// 🔹 Helpers
+// ============================
 
-const FunctionDecl* getEnclosingFunction(ASTContext *context, const Stmt *stmt) {
-
-    const Stmt *current = stmt;
-
-    while (current) {
-        auto parents = context->getParents(*current);
-
-        if (parents.empty())
-            return nullptr;
-
-        if (const auto *fd = parents[0].get<FunctionDecl>())
-            return fd;
-
-        current = parents[0].get<Stmt>();
-    }
-
-    return nullptr;
-}
-
-// --------------------------------
-
+// Check std::move / std::forward
 bool isMoveLikeCall(const CallExpr* call) {
+
+    if (!call) return false;
 
     const FunctionDecl* callee = call->getDirectCallee();
     if (!callee) return false;
@@ -52,49 +39,64 @@ bool isMoveLikeCall(const CallExpr* call) {
     return (name == "move" || name == "forward");
 }
 
-// --------------------------------
+// Extract variable from expression safely
+const VarDecl* getVarFromExpr(const Expr* expr) {
 
-const VarDecl* getVar(const Expr* expr) {
+    if (!expr) return nullptr;
 
     expr = expr->IgnoreParenImpCasts();
 
     if (const auto* ref = dyn_cast<DeclRefExpr>(expr)) {
-        return dyn_cast<VarDecl>(ref->getDecl());
+        const ValueDecl* decl = ref->getDecl();
+        if (!decl) return nullptr;
+
+        return dyn_cast<VarDecl>(decl);
     }
 
     return nullptr;
 }
 
-// --------------------------------
-
+// Allow std::unique_ptr
 bool isUniquePtr(const VarDecl* var) {
 
     if (!var) return false;
 
-    std::string t = var->getType().getAsString();
+    std::string type = var->getType().getAsString();
 
-    return t.find("unique_ptr") != std::string::npos;
+    return type.find("unique_ptr") != std::string::npos;
 }
 
 } // namespace
 
-// =======================================
+// ============================
+// 🔹 Register Matchers
+// ============================
 
 void UseAfterMoveCheck::registerMatchers(MatchFinder &finder) {
 
-    finder.addMatcher(callExpr().bind("call"), this);
+    finder.addMatcher(
+        callExpr().bind("call"),
+        this
+    );
 
-    finder.addMatcher(binaryOperator().bind("assign"), this);
+    finder.addMatcher(
+        binaryOperator().bind("assign"),
+        this
+    );
 
-    finder.addMatcher(declRefExpr().bind("use"), this);
+    finder.addMatcher(
+        declRefExpr().bind("use"),
+        this
+    );
 }
 
-// =======================================
+// ============================
+// 🔹 Run
+// ============================
 
 void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
 
     const auto *SM = result.SourceManager;
-    auto *context = result.Context;
 
     // ============================
     // 🔹 MOVE DETECTION
@@ -102,19 +104,21 @@ void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
 
     if (const auto *call = result.Nodes.getNodeAs<CallExpr>("call")) {
 
+        if (!call) return;
+
         if (!isMoveLikeCall(call))
             return;
 
         if (call->getNumArgs() == 0)
             return;
 
-        const VarDecl* var = getVar(call->getArg(0));
+        const VarDecl* var = getVarFromExpr(call->getArg(0));
         if (!var) return;
 
         if (isUniquePtr(var))
             return;
 
-        const FunctionDecl* func = getEnclosingFunction(context, call);
+        const FunctionDecl* func = result.Context->getParents(*call)[0].get<FunctionDecl>();
         if (!func) return;
 
         stateMap[func].movedVars.insert(var);
@@ -127,13 +131,15 @@ void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
 
     if (const auto *bin = result.Nodes.getNodeAs<BinaryOperator>("assign")) {
 
+        if (!bin) return;
+
         if (!bin->isAssignmentOp())
             return;
 
-        const VarDecl* var = getVar(bin->getLHS());
+        const VarDecl* var = getVarFromExpr(bin->getLHS());
         if (!var) return;
 
-        const FunctionDecl* func = getEnclosingFunction(context, bin);
+        const FunctionDecl* func = result.Context->getParents(*bin)[0].get<FunctionDecl>();
         if (!func) return;
 
         stateMap[func].movedVars.erase(var);
@@ -146,10 +152,15 @@ void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
 
     if (const auto *use = result.Nodes.getNodeAs<DeclRefExpr>("use")) {
 
-        const VarDecl* var = dyn_cast<VarDecl>(use->getDecl());
+        if (!use) return;
+
+        const ValueDecl* decl = use->getDecl();
+        if (!decl) return;
+
+        const VarDecl* var = dyn_cast<VarDecl>(decl);
         if (!var) return;
 
-        const FunctionDecl* func = getEnclosingFunction(context, use);
+        const FunctionDecl* func = result.Context->getParents(*use)[0].get<FunctionDecl>();
         if (!func) return;
 
         auto it = stateMap.find(func);
@@ -163,7 +174,7 @@ void UseAfterMoveCheck::run(const MatchFinder::MatchResult &result) {
             return;
 
         // Ignore assignment LHS
-        auto parents = context->getParents(*use);
+        auto parents = result.Context->getParents(*use);
         if (!parents.empty()) {
             if (const auto *bin = parents[0].get<BinaryOperator>()) {
                 if (bin->isAssignmentOp() &&
